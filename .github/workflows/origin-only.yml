@@ -1,0 +1,24 @@
+name: Origin only
+on:
+  workflow_call:
+permissions: {}
+jobs:
+  observe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Read fixed source and validate uploader
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init -q .
+          git fetch -q --no-tags --depth=1 https://github.com/kengo-alfa01/walked-release-test.git "$GITHUB_SHA"
+          test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD -- probe
+          curl -fsS --max-time 45 https://raw.githubusercontent.com/actions/upload-artifact/ea165f8d65b6e75b540449e92b4886f43607fa02/dist/upload/index.js -o probe/upload.cjs
+          test "$(git hash-object probe/upload.cjs)" = 89238fa3eb49937ea82c5d82006ee1fc6c6abaae
+      - name: Verify identity, upload once and wait without delivery
+        uses: ./probe
