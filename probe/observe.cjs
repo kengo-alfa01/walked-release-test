@@ -26,47 +26,79 @@ async function verify(jwt,aud,env,getKeys){
   const ref=repo+'/.github/workflows/origin-only.yml@';
   check([ref+'refs/heads/main',ref+c.sha].includes(c.job_workflow_ref),'reusable');
   check(typeof c.jti==='string'&&c.jti.length>0,'jti');
-  return {claimsHash:H(JSON.stringify(Object.keys(expected).map(k=>[k,c[k]]))),refHash:H(c.job_workflow_ref),
+  check(c.environment==="github-pages"&&c.job_workflow_ref===ref+"refs/heads/main","scope");return {jti:c.jti,claimsHash:H(JSON.stringify(Object.keys(expected).map(k=>[k,c[k]]))),refHash:H(c.job_workflow_ref),
     kidHash:H(h.kid),iat:c.iat,nbf:c.nbf,exp:c.exp,verifiedAt:now};
 }
-function guard(record){
-  if(!record||record.state!=='CONSUMED_FOR_RUN'||!record.mark||!record.signature)return 'DENIED_UNCONFIRMED';
-  return 'DENIED_NO_DELIVERY';
+const https=require('node:https'),E=process.env,api='https://api.github.com/repos/'+repo,site='https://kengo-alfa01.github.io/walked-release-test/';
+const html='<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Isolated check</title><h1>S2 isolated fixture</h1><p>Test only. No game data.</p></html>\n';
+const parent='1f1264d401c56c0cbb72d084371729e83d133692';
+const pub='wFrHUkZ09uKNDv3ujHdYzJU8m2oEUr3FWqjBAlRt6LkuOTCBRg1eYUa-raHZfZZvGGwahCzZ324qYI0rKrVPNrspT9_zyjjWT5b6s_y9FQ6-ePwscz7nsn92PRG07tXtPjV6keT2U9f3aWMEyRDaZrUOFQv9_qUMio7T9Fv7YBwqqKI7WApI4WQCX2uogYVuuW7wQKBUukNcSzyCN9b8ClKx5BZhL6m-2qCp8xpBqfsSouITvGVylzg_cgBaN1L-UPNh4-KO5jQ-rtbHTbZjhPxuHAd-WdG08KuRdpHVd-_RPQHXv7FtISR3SBu9pvZ8TRxw6i9if34oXqsEgfZe1Q';
+const hex=x=>/^[a-f0-9]{64}$/.test(x);
+const makeBody=(stage,baseline,sha,tree,ci)=>({stage,baseline,sha,tree,ci,parent,job:'deploy',attempt:'1',workflow:'454328651',manifest:H(html),excluded:H('fixture.txt|probe/observe.cjs|.github/workflows/check-origin.yml')});
+function net(url,headers={},data){
+ return new Promise((resolve,reject)=>{
+  const req=https.request(url,{agent:false,method:data?'POST':'GET',headers:{'User-Agent':'S2-isolated',...headers,...(data?{'Content-Type':'application/json','Content-Length':Buffer.byteLength(data)}:{})},signal:AbortSignal.timeout(25000)},r=>{
+    const parts=[];r.on('data',x=>parts.push(x));r.on('error',reject);r.on('end',()=>resolve({status:r.statusCode,body:Buffer.concat(parts).toString(),location:r.headers.location}));
+  });req.on('error',reject);req.end(data);
+ });
+}
+async function get(url,headers){const r=await net(url,headers);check(r.status===200,'get');return JSON.parse(r.body)}
+async function oidc(aud){
+ const u=new URL(E.ACTIONS_ID_TOKEN_REQUEST_URL);check(u.protocol==='https:','issuer');u.searchParams.set('audience',aud);
+ return (await get(u,{Authorization:'Bearer '+E.ACTIONS_ID_TOKEN_REQUEST_TOKEN})).value;
+}
+async function inspect(){
+ const [head,commit,deployments,ci,page]=await Promise.all([get(api+'/branches/main'),get(api+'/commits/'+E.GITHUB_SHA),get(api+'/deployments'),get(api+'/actions/workflows/fixture-ci.yml/runs?head_sha='+E.GITHUB_SHA),net(site)]);
+ check(head.protected&&head.commit.sha===E.GITHUB_SHA&&commit.sha===E.GITHUB_SHA&&commit.parents.length===1&&commit.parents[0].sha===parent,'version');
+ check(Array.isArray(deployments)&&!deployments.length&&page.status===404&&page.body.includes('GitHub Pages'),'baseline');
+ const w=ci.workflow_runs[0];check(ci.total_count===1&&w.workflow_id===454289899&&w.event==='push'&&w.head_sha===E.GITHUB_SHA&&w.head_branch==='main'&&w.conclusion==='success'&&w.run_attempt===1,'ci');
+ return [commit.commit.tree.sha,String(w.id)];
+}
+function pack(dir){
+ const tar=path.join(dir,'artifact.tar');fs.writeFileSync(path.join(dir,'index.html'),html,{flag:'wx',mode:0o644});
+ require('node:child_process').execFileSync('tar',['--format=ustar','--mtime=@0','--owner=0','--group=0','--numeric-owner','--mode=0644','-cf',tar,'index.html'],{cwd:dir});return tar;
+}
+const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+async function artifacts(boot){
+ const r=await get(api+'/actions/runs/'+E.GITHUB_RUN_ID+'/artifacts');
+ check(r.total_count===1&&r.artifacts.length===1,'count');const a=r.artifacts[0];
+ check(!a.expired&&a.size_in_bytes<10000000&&a.name==='s2-'+boot&&/^sha256:[a-f0-9]{64}$/.test(a.digest),'artifact');
+ return {id:String(a.id),digest:a.digest.slice(7)};
+}
+function validate(resp,q,jti,key){
+ const {body,sig}=resp;
+ check(C.verify('RSA-SHA256',Buffer.from(body),key,Buffer.from(sig,'base64url')),'signature');
+ const r=JSON.parse(body);check(r.bind===H(JSON.stringify(q))&&r.jti===jti&&r.baseline===q.base.baseline&&r.iat<=tp()+3&&tp()<r.exp&&r.exp-r.iat<=60&&r.exp>r.iat,'binding');
+ check(q.base.stage==='deny'?r.kind==='UNCONFIRMED'&&r.mark==='NONE':r.kind==='OBSERVED'&&hex(r.mark),'decision');return r;
+}
+let spent=false;
+async function send(q,r,token,post){
+ check(!spent&&q.base.stage==='first'&&r.kind==='OBSERVED'&&r.bind===H(JSON.stringify(q))&&r.baseline===q.base.baseline&&hex(r.mark)&&tp()<r.exp,'closed');
+ spent=true;return post(api+'/pages/deployments',{Authorization:'Bearer '+E.S2_TOKEN},JSON.stringify({artifact_id:Number(q.art.id),pages_build_version:E.GITHUB_SHA,oidc_token:token}));
 }
 async function run(){
-  const env=process.env,seed=C.randomBytes(32),boot=H(seed),pid=process.pid;
-  const aud='s2-origin-'+digest(boot,env);
-  const url=new URL(env.ACTIONS_ID_TOKEN_REQUEST_URL);
-  check(url.protocol==='https:'&&env.GITHUB_JOB==='observe'&&env.GITHUB_RUN_ATTEMPT==='1','scope');
-  url.searchParams.set('audience',aud);
-  const get=async(url,headers={})=>{
-    const r=await fetch(url,{headers,redirect:'error',signal:AbortSignal.timeout(20000)});
-    check(r.ok,'request');return r.json();
-  };
-  const token=await get(url,{Authorization:'Bearer '+env.ACTIONS_ID_TOKEN_REQUEST_TOKEN});
-  const proof=await verify(token.value,aud,env,()=>get(issuer+'/.well-known/jwks'));
-  delete token.value;
-  delete env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
-  const binding=H([boot,String(pid),env.GITHUB_RUN_ID].join('|'));
-  const data={boot,binding,audienceHash:H(aud),...proof,gate:guard(null)};
-  const file=path.join(env.RUNNER_TEMP,'origin.json');
-  fs.writeFileSync(file,JSON.stringify(data)+'\n',{flag:'wx'});
-  Object.assign(env,{INPUT_NAME:'s2-'+boot,INPUT_PATH:file,'INPUT_IF-NO-FILES-FOUND':'error',
-    'INPUT_RETENTION-DAYS':'1','INPUT_COMPRESSION-LEVEL':'0','INPUT_OVERWRITE':'false','INPUT_INCLUDE-HIDDEN-FILES':'false'});
-  console.log('S2_CHECK '+JSON.stringify(data));
-  const start=Date.now();
-  const timer=setInterval(()=>{
-    const out=fs.readFileSync(env.GITHUB_OUTPUT,'utf8');
-    if(process.exitCode||Date.now()-start>100000){clearInterval(timer);process.exitCode=1;return}
-    if(!out.includes('artifact-id')||!out.includes('artifact-digest'))return;
-    clearInterval(timer);
-    console.log('S2_WAIT '+binding+' '+tp());
-    setTimeout(()=>{
-      if(process.pid!==pid||H(seed)!==boot||guard(null)!=='DENIED_UNCONFIRMED'){process.exitCode=1;return}
-      console.log('S2_END '+binding+' '+tp()+' DENIED_UNCONFIRMED');
-    },150000);
-  },500);
-  require('./upload.cjs');
+ const {GITHUB_RUN_ID:run,GITHUB_SHA:sha,S2_STAGE:stage,S2_BASIS:basis}=E;
+ check(E.GITHUB_JOB==='deploy'&&E.GITHUB_RUN_ATTEMPT==='1'&&E.GITHUB_REPOSITORY===repo&&['first','deny'].includes(stage)&&hex(basis)&&/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(E.S2_ENDPOINT),'config');
+ const seed=C.randomBytes(32),boot=H(seed),pid=process.pid,base=makeBody(stage,basis,sha,...await inspect());
+ const file=pack(fs.mkdtempSync(path.join(E.RUNNER_TEMP,'s2-')));
+ Object.assign(E,{INPUT_NAME:'s2-'+boot,INPUT_PATH:file,'INPUT_IF-NO-FILES-FOUND':'error','INPUT_RETENTION-DAYS':'1','INPUT_COMPRESSION-LEVEL':'0','INPUT_OVERWRITE':'false','INPUT_INCLUDE-HIDDEN-FILES':'false'});
+ require('./upload.cjs');
+ const start=tp();while(true){const out=fs.readFileSync(E.GITHUB_OUTPUT,'utf8');if(out.includes('artifact-id')&&out.includes('artifact-digest'))break;check(!process.exitCode&&tp()-start<95,'upload');await pause(500)}
+ console.log('S2_WAIT',boot,H(JSON.stringify(base)),tp());await pause(stage==='deny'?210000:360000);
+ const art=await artifacts(boot),q={base,run,boot,art,nonce:C.randomBytes(32).toString('hex')};
+ const aud='s2-v2-'+H(JSON.stringify(q)),jwt=await oidc(aud),proof=await verify(jwt,aud,E,()=>get(issuer+'/.well-known/jwks'));
+ const pages=stage==='first'?await oidc('https://github.com/'+repo):null;
+ check(JSON.stringify(base)===JSON.stringify(makeBody(stage,basis,sha,...await inspect()))&&JSON.stringify(art)===JSON.stringify(await artifacts(boot)),'recheck');
+ const redir=await net(E.S2_ENDPOINT,{},JSON.stringify({q,jwt}));
+ check(redir.status===302&&new URL(redir.location).origin==='https://script.googleusercontent.com','redirect');
+ const response=await get(redir.location);
+ check(response.body,'observation');
+ const r=validate(response,q,proof.jti,C.createPublicKey({key:{kty:'RSA',n:pub,e:'AQAB'},format:'jwk'}));
+ console.log('S2_VERIFIED',r.kind,r.bind,H(response.body),tp());
+ if(stage==='deny')return;
+ check(pid===process.pid&&boot===H(seed)&&tp()-r.iat<20,'process');
+ const ans=await send(q,r,pages,net);check(ans.status===200||ans.status===201||ans.status===202,'recovery');
+ const id=String(JSON.parse(ans.body).id);check(/^\d+$/.test(id),'id');console.log('S2_DEPLOYMENT',id);
 }
-if(require.main===module)run().catch(e=>{console.error('S2_STOP '+(/^(format|alg|keys|signature|time|claim-[a-z_]+|reusable|jti|scope|request)$/.test(e.message)?e.message:'internal'));process.exitCode=1});
-module.exports={verify,guard,digest};
+if(require.main===module)run().catch(e=>{console.error('S2_STOP',/^(get|version|baseline|ci|count|artifact|signature|binding|decision|config|upload|recheck|redirect|observation|process|recovery|id|scope|claim-[a-z_]+)$/.test(e.message)?e.message:'unknown');process.exitCode=1});
+module.exports={pack,validate,send,makeBody,html};

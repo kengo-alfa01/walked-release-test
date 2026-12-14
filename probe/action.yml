@@ -1,5 +1,5 @@
-name: Isolated observation
-description: Verify the caller and wait with no delivery path
+name: Isolated first check
+description: Check fixed release conditions
 runs:
   using: node24
   main: observe.cjs

@@ -1,14 +1,21 @@
 name: Origin only
 on:
   workflow_call:
+    secrets:
+      endpoint:
+        required: true
 permissions: {}
 jobs:
-  observe:
+  deploy:
+    environment:
+      name: github-pages
+      deployment: false
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 13
     permissions:
       contents: read
       id-token: write
+      pages: write
     steps:
       - name: Read fixed source and validate uploader
         shell: bash
@@ -20,5 +27,10 @@ jobs:
           git checkout -q FETCH_HEAD -- probe
           curl -fsS --max-time 45 https://raw.githubusercontent.com/actions/upload-artifact/ea165f8d65b6e75b540449e92b4886f43607fa02/dist/upload/index.js -o probe/upload.cjs
           test "$(git hash-object probe/upload.cjs)" = 89238fa3eb49937ea82c5d82006ee1fc6c6abaae
-      - name: Verify identity, upload once and wait without delivery
+      - name: Verify single candidate and enforce the management decision
         uses: ./probe
+        env:
+          S2_STAGE: ${{ github.event.inputs.stage }}
+          S2_BASIS: ${{ github.event.inputs.basis }}
+          S2_ENDPOINT: ${{ secrets.endpoint }}
+          S2_TOKEN: ${{ github.token }}

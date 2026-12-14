@@ -1,6 +1,17 @@
 name: Isolated origin check
 on:
   workflow_dispatch:
+    inputs:
+      stage:
+        type: choice
+        required: true
+        options: [deny, first]
+      basis:
+        type: string
+        required: true
+concurrency:
+  group: s2-isolated
+  cancel-in-progress: false
 permissions: {}
 jobs:
   origin:
@@ -8,4 +19,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      pages: write
+    secrets:
+      endpoint: ${{ secrets.S2_ENDPOINT }}
     uses: ./.github/workflows/origin-only.yml
