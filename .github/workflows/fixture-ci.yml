@@ -22,3 +22,15 @@ jobs:
           test "$(git show -s --format=%P FETCH_HEAD)" = "$PREVIOUS"
           test "$(git rev-parse FETCH_HEAD:fixture.txt)" = 377d5151cd4e45bd28c71389ecb5a9105098e5d0
           git diff --check "$PREVIOUS" "$GITHUB_SHA"
+      - name: Measure empty Pages baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          url=https://kengo-alfa01.github.io/walked-release-test/
+          time=$(date -u +%FT%TZ)
+          status=$(curl --silent --show-error --max-time 20 --retry 0 --output "$RUNNER_TEMP/page" --write-out '%{http_code}' "$url")
+          echo "S2_HTTP $time $url $status"
+          test "$status" = 404
+          grep -q 'GitHub Pages' "$RUNNER_TEMP/page"
+          curl --fail --silent --show-error --max-time 20 --retry 0 https://api.github.com/repos/kengo-alfa01/walked-release-test/deployments | jq -e 'type == "array" and length == 0'
+          echo 'S2_NO_DEPLOYMENTS'
